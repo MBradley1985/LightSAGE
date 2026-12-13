@@ -27,6 +27,7 @@ struct cli_dict
     std::vector<std::string> _output_fields;
     std::string _outdir;
     bool _central_galaxies = false;
+    bool _compress = false; // gzip + shuffle the cone's datasets
 };
 
 } // namespace tao

@@ -10,6 +10,28 @@
 constexpr hsize_t DEFAULT_CHUNK_SIZE = 100000;
 
 // Helper function to write string attribute to HDF5 dataset
+// --compress: shuffle + gzip on each chunked dataset of the cone, as SAGE26
+// does with CompressOutputOn.  gzip level 1: on a 946k-galaxy cone 30%
+// faster to write than level 4 for a 3% larger file (7.27 GB -> 1.57 GB);
+// shuffle groups each value's bytes, so mostly-empty history bins compress
+// well.  Lossless: the stored values are unchanged.
+static const unsigned CONE_GZIP_LEVEL = 1;
+
+static void set_cone_filters(hid_t dcpl, bool compress)
+{
+    if (!compress)
+        return;
+    if (!H5Zfilter_avail(H5Z_FILTER_DEFLATE) || !H5Zfilter_avail(H5Z_FILTER_SHUFFLE))
+    {
+        std::cerr << "Error: --compress but this HDF5 library has no gzip (deflate) or "
+                     "shuffle filter.  Rebuild HDF5 with zlib, or run without --compress."
+                  << std::endl;
+        throw hpc::silent_terminate();
+    }
+    H5Pset_shuffle(dcpl);
+    H5Pset_deflate(dcpl, CONE_GZIP_LEVEL);
+}
+
 static void write_dataset_string_attribute(hid_t dset_id, const std::string& attr_name,
                                            const std::string& value)
 {
@@ -154,6 +176,7 @@ static void write_lightcone_header(hid_t file_id, const tao::cli_dict& dict)
         write_string_attribute(group_id, "filter_max", dict._filter_max);
         write_bool_attribute(group_id, "unique", dict._unique);
         write_int_attribute(group_id, "rng_seed", dict._rng_seed);
+        write_bool_attribute(group_id, "compress", dict._compress);
 
         // Join output fields into a single string
         std::string outfields_str;
@@ -284,7 +307,8 @@ public:
                         // Append this rank's rows, keeping the column's shape
                         // (histories are (n, bins)) and type; the attributes come
                         // from the first rank's file.
-                        append_rows(_file0.id(), h5file.id(), dataset_name, first_file);
+                        append_rows(_file0.id(), h5file.id(), dataset_name, first_file,
+                                    global_cli_dict._compress);
                         if (first_file)
                         {
                             first_file = false;
@@ -336,6 +360,7 @@ public:
     hdf5(const std::string& name = std::string())
         : module_type(name)
         , _chunk_size(10000)
+        , _compress(false)
         , _ready(false)
         , _records(0)
     {
@@ -362,6 +387,7 @@ public:
         std::list<boost::optional<std::string>> field_labels;
         std::string filename = global_cli_dict._outfile;
         _fn = global_cli_dict._outdir + "/" + _construct_filename(filename);
+        _compress = global_cli_dict._compress;
 
         // Store input kdtree file path for attribute reading
         _input_kdtree_file = global_cli_dict._dataset;
@@ -641,10 +667,21 @@ public:
                     field_ncols = n_cols;
                     hsize_t dims2[2] = {static_cast<hsize_t>(thistime), n_cols};
                     hsize_t maxdims2[2] = {H5S_UNLIMITED, n_cols};
-                    hsize_t chunk2[2] = {static_cast<hsize_t>(_chunk_size), n_cols};
+                    hsize_t rows2 = static_cast<hsize_t>(_chunk_size);
+                    if (_compress)
+                    {
+                        // Compressed chunks are rewritten whenever a batch
+                        // only partly fills them unless they stay in HDF5's
+                        // 1 MB chunk cache: keep each under that.
+                        hsize_t row_bytes = H5Tget_size(h5_elem_type) * n_cols;
+                        rows2 = std::max<hsize_t>(
+                            64, std::min<hsize_t>(rows2, (1u << 20) / std::max<hsize_t>(row_bytes, 1)));
+                    }
+                    hsize_t chunk2[2] = {rows2, n_cols};
                     hid_t fspace_id = H5Screate_simple(2, dims2, maxdims2);
                     hid_t plist_id = H5Pcreate(H5P_DATASET_CREATE);
                     H5Pset_chunk(plist_id, 2, chunk2);
+                    set_cone_filters(plist_id, _compress);
                     hid_t dset_id = H5Dcreate2(_file.id(), field_name.c_str(), h5_elem_type,
                                                fspace_id, H5P_DEFAULT, plist_id, H5P_DEFAULT);
                     H5Pclose(plist_id);
@@ -657,6 +694,7 @@ public:
                     dspace.create(1, true);
                     h5::property_list props(H5P_DATASET_CREATE);
                     props.set_chunk_size(_chunk_size);
+                    set_cone_filters(props.id(), _compress);
                     dset = new hpc::h5::dataset(_file, field_name, dtype, dspace, props);
                     dset->set_extent(thistime);
                 }
@@ -1081,7 +1119,8 @@ protected:
     /// (created on the first call with the source's type and shape, growing
     /// along the first axis only).  A column of n rows and any trailing
     /// shape (e.g. a history of 64 bins) keeps that shape.
-    static void append_rows(hid_t dst_file, hid_t src_file, const std::string& name, bool create)
+    static void append_rows(hid_t dst_file, hid_t src_file, const std::string& name, bool create,
+                            bool compress = false)
     {
         hid_t src = H5Dopen2(src_file, name.c_str(), H5P_DEFAULT);
         hid_t type = H5Dget_type(src);
@@ -1106,6 +1145,7 @@ protected:
             hid_t space = H5Screate_simple(rank, start.data(), maxd.data());
             hid_t plist = H5Pcreate(H5P_DATASET_CREATE);
             H5Pset_chunk(plist, rank, chunk.data());
+            set_cone_filters(plist, compress);
             dst = H5Dcreate2(dst_file, name.c_str(), type, space, H5P_DEFAULT, plist,
                              H5P_DEFAULT);
             H5Pclose(plist);
@@ -1351,6 +1391,7 @@ protected:
     std::list<hsize_t> _dset_ncols;     // 0 for scalar; n_cols for 2D array fields
     std::list<std::string> _dset_names; // encoded dataset name for each field
     hsize_t _chunk_size;
+    bool _compress;
     bool _ready;
     tao::filter const* _filt;
 };

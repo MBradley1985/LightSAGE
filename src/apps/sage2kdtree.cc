@@ -45,6 +45,39 @@
 using namespace ::tao;
 using namespace ::hpc;
 
+// --compress: the KD-tree (a full re-indexed copy of the run) and its
+// intermediate by-snapshot file chunked, shuffled and gzipped (level 1, as
+// the cone), so a big run's peak disk use doesn't blow up.  Chunks stay
+// under HDF5's 1 MB chunk cache.  Without it the datasets are contiguous, as
+// before.  Lossless.
+static hpc::h5::property_list kd_create_props(bool compress, hsize_t n_rows, hsize_t n_cols,
+                                              size_t elem_bytes)
+{
+    if (!compress || n_rows == 0)
+        return hpc::h5::property_list();
+    if (!H5Zfilter_avail(H5Z_FILTER_DEFLATE) || !H5Zfilter_avail(H5Z_FILTER_SHUFFLE))
+    {
+        std::cerr << "Error: --compress but this HDF5 library has no gzip (deflate) or "
+                     "shuffle filter.  Rebuild HDF5 with zlib, or run without --compress."
+                  << std::endl;
+        throw hpc::silent_terminate();
+    }
+    hpc::h5::property_list props(H5P_DATASET_CREATE);
+    hsize_t row_bytes = std::max<hsize_t>(1, elem_bytes * std::max<hsize_t>(n_cols, 1));
+    hsize_t rows =
+        std::max<hsize_t>(1, std::min<hsize_t>(n_rows, std::max<hsize_t>(64, (1u << 20) / row_bytes)));
+    if (n_cols > 0)
+    {
+        hsize_t chunk[2] = {rows, n_cols};
+        H5Pset_chunk(props.id(), 2, chunk);
+    }
+    else
+        H5Pset_chunk(props.id(), 1, &rows);
+    H5Pset_shuffle(props.id());
+    H5Pset_deflate(props.id(), 1);
+    return props;
+}
+
 // Helper for memory reporting
 long get_peak_rss_kb()
 {
@@ -330,6 +363,7 @@ private:
     hpc::fs::path _bysnap_fn;     // Phase 3 output
 
     unsigned _ppc;                      // Particles per cell for KD-tree
+    bool _compress = false;             // gzip + shuffle the output (--compress)
     int _verb;                          // Verbosity level
     bool _build_central_galaxies_index; // Build CSR satellite index
     bool _no_arrays;                    // Skip 2D array fields
@@ -385,6 +419,8 @@ sage2kdtree_application::sage2kdtree_application(int argc, char* argv[])
         "output,o", hpc::po::value<hpc::fs::path>(&_output_fn)->required(),
         "Output KD-tree HDF5 file")("ppc", hpc::po::value<unsigned>(&_ppc)->default_value(1000),
                                     "Particles per cell for KD-tree")(
+        "compress", hpc::po::bool_switch(&_compress)->default_value(false),
+        "gzip + shuffle compress the KD-tree and its intermediate file (lossless)")(
         "verbose,v", hpc::po::value<int>(&_verb)->default_value(1),
         "Verbosity level (0=quiet, 1=progress, 2=info, 3=debug)")(
         "centralgalaxies",
@@ -899,12 +935,14 @@ void sage2kdtree_application::phase1_direct_sage_to_snapshot()
             {
                 std::vector<hsize_t> dims2 = {total_gals, n_cols};
                 hpc::h5::dataspace dspace(dims2);
-                dset = hpc::h5::dataset(out_group, fname, type, dspace, hpc::h5::property_list());
+                dset = hpc::h5::dataset(out_group, fname, type, dspace,
+                                        kd_create_props(_compress, total_gals, n_cols, type.size()));
             }
             else
             {
                 hpc::h5::dataspace dspace(total_gals);
-                dset = hpc::h5::dataset(out_group, fname, type, dspace, hpc::h5::property_list());
+                dset = hpc::h5::dataset(out_group, fname, type, dspace,
+                                        kd_create_props(_compress, total_gals, 0, type.size()));
             }
 
             if (my_count > 0 && !open_files.empty())
@@ -1910,15 +1948,17 @@ void sage2kdtree_application::phase4_build_kdtree_index()
                         src_sp.simple_extent_dims<std::vector<hsize_t>>(src_dims);
                         std::vector<hsize_t> out_dims = {total_gals, src_dims[1]};
                         hpc::h5::dataspace field_space(out_dims);
-                        hpc::h5::dataset out_ds(out_file, "data/" + out_name, field_type,
-                                                field_space, hpc::h5::property_list());
+                        hpc::h5::dataset out_ds(
+                            out_file, "data/" + out_name, field_type, field_space,
+                            kd_create_props(_compress, total_gals, src_dims[1], field_type.size()));
                         (void)out_ds;
                     }
                     else
                     {
                         hpc::h5::dataspace field_space(total_gals);
-                        hpc::h5::dataset out_ds(out_file, "data/" + out_name, field_type,
-                                                field_space, hpc::h5::property_list());
+                        hpc::h5::dataset out_ds(
+                            out_file, "data/" + out_name, field_type, field_space,
+                            kd_create_props(_compress, total_gals, 0, field_type.size()));
                         (void)out_ds;
                     }
 
@@ -2554,3 +2594,4 @@ void sage2kdtree_application::_write_central_galaxy_index(
 
 #define HPC_APP_CLASS sage2kdtree_application
 #include <libhpc/mpi/main.hh>
+

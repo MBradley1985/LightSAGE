@@ -61,6 +61,9 @@ KdApplication::KdApplication(int argc, char* argv[])
         ("centralgalaxies",
          hpc::po::bool_switch(&_global_cli_dict._central_galaxies)->default_value(false),
          "Central galaxies mode: include all satellites when their central is in lightcone")(
+            "compress", hpc::po::bool_switch(&_global_cli_dict._compress)->default_value(false),
+            "gzip + shuffle compress the cone's datasets (lossless; as SAGE26's "
+            "CompressOutputOn)")(
             "verbose,v",
             "verbose output")("debug", "debug output")("version", "print version number and exit");
 
@@ -110,6 +113,7 @@ KdApplication::KdApplication(int argc, char* argv[])
         std::cout << "outfile=" << _global_cli_dict._outfile << std::endl;
         std::cout << "outdir=" << _global_cli_dict._outdir << std::endl;
         std::cout << "centralgalaxies=" << _global_cli_dict._central_galaxies << std::endl;
+        std::cout << "compress=" << _global_cli_dict._compress << std::endl;
     }
     if (_global_cli_dict._rng_seed == 0)
     {

@@ -16,4 +16,6 @@ else
     module load gsl/2.7   # required by SAGE (sage-model submodule)
 fi
 
-"${MY_ROOT}/bin/cli_lightcone" "$@"
+# LIGHTCONE_MPIRUN (e.g. "mpirun -np 16") runs the cone over that many MPI
+# ranks, after the modules above; unset, it runs as one process.
+${LIGHTCONE_MPIRUN:+$LIGHTCONE_MPIRUN} "${MY_ROOT}/bin/cli_lightcone" "$@"

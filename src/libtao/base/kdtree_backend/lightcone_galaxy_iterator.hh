@@ -55,10 +55,11 @@ public:
             _gal_it = new lightcone_galaxy_iterator<backend_type>(
                 *mylc, be, qry, _tile_it_common_to_all_snapshots, bat, flt);
             _gal_end = new lightcone_galaxy_iterator<backend_type>();
-            // if( *_gal_it == *_gal_end )
-            //    ++_snap_ii;
         }
-        // while( _snap_ii < lc.snapshot_bins().size() && *_gal_it == *_gal_end );
+        // The first shell may hold nothing for this rank: move on to one that
+        // does (see _next_shell).
+        if (*_gal_it == *_gal_end)
+            _next_shell();
     }
 
     reference_type operator*() { return *_gal_it; }
@@ -66,6 +67,17 @@ public:
     void operator++()
     {
         if (++(*_gal_it) == *_gal_end)
+            _next_shell();
+    }
+
+    /// Move on to the next snapshot shell that holds galaxies for this rank.
+    /// With several MPI ranks a thin shell can hold none of a rank's KD-tree
+    /// cells; stopping on it handed back the previous batch again (repeated
+    /// rows near the observer).  One rank never meets an empty shell, so its
+    /// output is unchanged.
+    void _next_shell()
+    {
+        while (true)
         {
             if (++_snap_ii < _lc->snapshot_bins().size())
             {
@@ -92,7 +104,10 @@ public:
                 _gal_it = new lightcone_galaxy_iterator<backend_type>(
                     *mylc, *_be, *_qry, _tile_it_common_to_all_snapshots, _bat, _flt);
                 _gal_end = new lightcone_galaxy_iterator<backend_type>();
+                if (*_gal_it == *_gal_end)
+                    continue; // nothing for this rank here: the next shell
             }
+            return;
         }
     }
 

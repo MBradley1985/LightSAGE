@@ -281,103 +281,49 @@ public:
                         }
                         std::string dataset_name = field_name;
                         // to_lower(dataset_name);
-                        //  Open source dataset
-                        hpc::h5::dataset src_dset(h5file, dataset_name);
-
-                        // Get datatype and dataspace from source
-                        hpc::h5::datatype dtype = src_dset.datatype();
-
-                        // Read data from source
-                        hsize_t size = src_dset.extent();
-                        std::vector<char> buffer(size * dtype.size());
-                        src_dset.read(buffer.data(), dtype);
-
-                        // Create destination dataset with same properties
-
-                        // Create destination dataset with same properties
+                        // Append this rank's rows, keeping the column's shape
+                        // (histories are (n, bins)) and type; the attributes come
+                        // from the first rank's file.
+                        append_rows(_file0.id(), h5file.id(), dataset_name, first_file);
                         if (first_file)
                         {
                             first_file = false;
-
-                            // Create property list for chunking
-                            hpc::h5::property_list props(H5P_DATASET_CREATE);
-                            props.set_chunk_size(DEFAULT_CHUNK_SIZE);
-
-                            // Create dataspace with initial size and maxsize
-                            hpc::h5::dataspace dspace;
-                            dspace.create(1, true);
-
-                            // Create dataset
-                            hpc::h5::dataset dst_dset(_file0, dataset_name, dtype, dspace, props);
-                            dst_dset.set_extent(size);
-
-                            // Copy HDF5 attributes from source to destination
                             hid_t src_id = H5Dopen2(h5file.id(), dataset_name.c_str(), H5P_DEFAULT);
                             hid_t dst_id = H5Dopen2(_file0.id(), dataset_name.c_str(), H5P_DEFAULT);
                             if (src_id >= 0 && dst_id >= 0)
                             {
-                                // Copy Description attribute
-                                if (H5Aexists(src_id, "Description") > 0)
+                                for (const char* attr : {"Description", "Units"})
                                 {
-                                    hid_t attr_id = H5Aopen(src_id, "Description", H5P_DEFAULT);
+                                    if (H5Aexists(src_id, attr) <= 0)
+                                        continue;
+                                    hid_t attr_id = H5Aopen(src_id, attr, H5P_DEFAULT);
                                     hid_t type_id = H5Aget_type(attr_id);
                                     size_t attr_size = H5Tget_size(type_id);
                                     std::vector<char> attr_buf(attr_size + 1, 0);
                                     H5Aread(attr_id, type_id, attr_buf.data());
                                     H5Aclose(attr_id);
-
-                                    write_dataset_string_attribute(dst_id, "Description",
+                                    write_dataset_string_attribute(dst_id, attr,
                                                                    std::string(attr_buf.data()));
                                     H5Tclose(type_id);
                                 }
-
-                                // Copy Units attribute
-                                if (H5Aexists(src_id, "Units") > 0)
-                                {
-                                    hid_t attr_id = H5Aopen(src_id, "Units", H5P_DEFAULT);
-                                    hid_t type_id = H5Aget_type(attr_id);
-                                    size_t attr_size = H5Tget_size(type_id);
-                                    std::vector<char> attr_buf(attr_size + 1, 0);
-                                    H5Aread(attr_id, type_id, attr_buf.data());
-                                    H5Aclose(attr_id);
-
-                                    write_dataset_string_attribute(dst_id, "Units",
-                                                                   std::string(attr_buf.data()));
-                                    H5Tclose(type_id);
-                                }
-
-                                H5Dclose(src_id);
-                                H5Dclose(dst_id);
                             }
-
-                            // Write data using chunking
-                            write_chunked_dataset(dst_dset, buffer.data(), size, dtype);
-
-                            dst_dset.close();
-                            src_dset.close();
-                        }
-                        else
-                        {
-                            hpc::h5::dataset dst_dset(_file0, dataset_name);
-
-                            // Get current size and extend
-                            hsize_t current_size = dst_dset.extent();
-                            dst_dset.set_extent(current_size + size);
-
-                            // Write data using chunking
-                            write_chunked_dataset(dst_dset, buffer.data(), size, dtype,
-                                                  current_size);
-
-                            dst_dset.close();
-                            src_dset.close();
+                            if (src_id >= 0)
+                                H5Dclose(src_id);
+                            if (dst_id >= 0)
+                                H5Dclose(dst_id);
                         }
                         h5file.close();
                         file_index++;
                     }
                 }
-                for (const auto& file : result_files)
+                // LIGHTSAGE_KEEP_RANK_FILES keeps each rank's own file (to see
+                // which rank wrote what).
+                if (!std::getenv("LIGHTSAGE_KEEP_RANK_FILES"))
                 {
-                    boost::filesystem::remove(file);
+                    for (const auto& file : result_files)
+                    {
+                        boost::filesystem::remove(file);
+                    }
                 }
             }
             _file0.close();
@@ -1129,6 +1075,72 @@ protected:
         // Use H5Lexists to check if the link exists
         htri_t link_exists = H5Lexists(file.id(), dataset_name.c_str(), H5P_DEFAULT);
         return (link_exists > 0);
+    }
+
+    /// Append the rows of `name` in `src_file` to `name` in `dst_file`
+    /// (created on the first call with the source's type and shape, growing
+    /// along the first axis only).  A column of n rows and any trailing
+    /// shape (e.g. a history of 64 bins) keeps that shape.
+    static void append_rows(hid_t dst_file, hid_t src_file, const std::string& name, bool create)
+    {
+        hid_t src = H5Dopen2(src_file, name.c_str(), H5P_DEFAULT);
+        hid_t type = H5Dget_type(src);
+        hid_t sspace = H5Dget_space(src);
+        int rank = H5Sget_simple_extent_ndims(sspace);
+        std::vector<hsize_t> dims(rank);
+        H5Sget_simple_extent_dims(sspace, dims.data(), nullptr);
+        size_t row_bytes = H5Tget_size(type);
+        for (int d = 1; d < rank; ++d)
+            row_bytes *= dims[d];
+        hsize_t n = rank > 0 ? dims[0] : 0;
+
+        hid_t dst;
+        hsize_t at = 0;
+        if (create)
+        {
+            std::vector<hsize_t> start(dims), maxd(dims), chunk(dims);
+            start[0] = 0;
+            maxd[0] = H5S_UNLIMITED;
+            chunk[0] = std::max<hsize_t>(
+                1, std::min<hsize_t>(DEFAULT_CHUNK_SIZE, std::max<hsize_t>(n, 1)));
+            hid_t space = H5Screate_simple(rank, start.data(), maxd.data());
+            hid_t plist = H5Pcreate(H5P_DATASET_CREATE);
+            H5Pset_chunk(plist, rank, chunk.data());
+            dst = H5Dcreate2(dst_file, name.c_str(), type, space, H5P_DEFAULT, plist,
+                             H5P_DEFAULT);
+            H5Pclose(plist);
+            H5Sclose(space);
+        }
+        else
+        {
+            dst = H5Dopen2(dst_file, name.c_str(), H5P_DEFAULT);
+            hid_t dspace = H5Dget_space(dst);
+            std::vector<hsize_t> cur(rank);
+            H5Sget_simple_extent_dims(dspace, cur.data(), nullptr);
+            H5Sclose(dspace);
+            at = cur[0];
+        }
+        if (n > 0)
+        {
+            std::vector<char> buf(n * row_bytes);
+            H5Dread(src, type, H5S_ALL, H5S_ALL, H5P_DEFAULT, buf.data());
+            std::vector<hsize_t> grown(dims);
+            grown[0] = at + n;
+            H5Dset_extent(dst, grown.data());
+            hid_t fspace = H5Dget_space(dst);
+            std::vector<hsize_t> off(rank, 0);
+            off[0] = at;
+            H5Sselect_hyperslab(fspace, H5S_SELECT_SET, off.data(), nullptr, dims.data(),
+                                nullptr);
+            hid_t mspace = H5Screate_simple(rank, dims.data(), nullptr);
+            H5Dwrite(dst, type, mspace, fspace, H5P_DEFAULT, buf.data());
+            H5Sclose(mspace);
+            H5Sclose(fspace);
+        }
+        H5Dclose(dst);
+        H5Sclose(sspace);
+        H5Tclose(type);
+        H5Dclose(src);
     }
 
     static void write_chunked_dataset(hpc::h5::dataset& dst_dset, const char* buffer, hsize_t size,

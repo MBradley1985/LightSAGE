@@ -272,11 +272,28 @@ void lightcone::_recalc()
         for (unsigned kk = 0; kk < ns; ++kk)
             snap_d[kk] = dist_of(_sim->redshift(kk));
         real_type inf = std::numeric_limits<real_type>::infinity();
-        auto far_edge = [&](unsigned kk) {
-            return kk == 0 ? inf : 0.5 * (snap_d[kk - 1] + snap_d[kk]);
+        // The boundary between snapshots j-1 and j lies halfway between the
+        // nearest snapshots on either side that hold galaxies: a run that
+        // wrote only some snapshots (or a KD-tree cut at --zmax) gives each
+        // written one a wider shell, and the empty ones none, so the cone
+        // has no gaps.  With every snapshot written this is the plain
+        // midpoint between neighbours.
+        auto boundary = [&](unsigned jj) -> real_type {
+            long lo = static_cast<long>(jj) - 1; // higher redshift side
+            while (lo >= 0 && !_sim->has_galaxies(lo))
+                --lo;
+            unsigned hi = jj; // lower redshift side
+            while (hi < ns && !_sim->has_galaxies(hi))
+                ++hi;
+            if (lo < 0)
+                return inf;
+            if (hi >= ns)
+                return 0.0;
+            return 0.5 * (snap_d[lo] + snap_d[hi]);
         };
+        auto far_edge = [&](unsigned kk) { return kk == 0 ? inf : boundary(kk); };
         auto near_edge = [&](unsigned kk) {
-            return kk + 1 == ns ? 0.0 : 0.5 * (snap_d[kk] + snap_d[kk + 1]);
+            return kk + 1 == ns ? 0.0 : boundary(kk + 1);
         };
         real_type d_lo = dist_of(_z[0]), d_hi = dist_of(_z[1]);
         unsigned first = ns, last = 0;

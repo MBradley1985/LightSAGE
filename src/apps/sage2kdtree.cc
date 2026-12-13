@@ -1417,11 +1417,32 @@ void sage2kdtree_application::_validate_inputs()
                 }
             }
 
-            // Check for at least one Snap_N group
+            // Check for at least one Snap_N group.  A run can write only some
+            // of its snapshots (SAGE26's NumOutputs), so any Snap_N counts,
+            // not just Snap_0, Snap_1, ... in order.
             int snap_count = 0;
-            while (test_file.has_link("Snap_" + std::to_string(snap_count)))
+            std::string first_snap;
             {
-                snap_count++;
+                H5G_info_t info;
+                H5Gget_info(test_file.id(), &info);
+                long lowest = -1;
+                for (hsize_t i = 0; i < info.nlinks; ++i)
+                {
+                    char buf[256];
+                    H5Lget_name_by_idx(test_file.id(), ".", H5_INDEX_NAME, H5_ITER_NATIVE, i, buf,
+                                       sizeof(buf), H5P_DEFAULT);
+                    std::string name(buf);
+                    if (name.rfind("Snap_", 0) != 0 || name.size() == 5 ||
+                        name.find_first_not_of("0123456789", 5) != std::string::npos)
+                        continue;
+                    snap_count++;
+                    long num = std::stol(name.substr(5));
+                    if (lowest < 0 || num < lowest)
+                    {
+                        lowest = num;
+                        first_snap = name;
+                    }
+                }
             }
 
             if (snap_count == 0)
@@ -1435,8 +1456,8 @@ void sage2kdtree_application::_validate_inputs()
                 if (_verb >= 2)
                     std::cout << "    Found " << snap_count << " snapshots" << std::endl;
 
-                // Validate required fields in Snap_0
-                auto snap0 = test_file.group("Snap_0");
+                // Validate required fields in the first snapshot written
+                auto snap0 = test_file.group(first_snap);
                 std::vector<std::string> required_fields = {"Posx", "Posy", "Posz"};
                 std::vector<std::string> missing_fields;
 
@@ -1455,7 +1476,8 @@ void sage2kdtree_application::_validate_inputs()
                     {
                         missing_list += field + " ";
                     }
-                    errors.push_back("Missing required fields in Snap_0: " + missing_list +
+                    errors.push_back("Missing required fields in " + first_snap + ": " +
+                                     missing_list +
                                      "\n      Suggestion: SAGE HDF5 output must contain position "
                                      "(Posx/y/z) and tree index fields");
                 }

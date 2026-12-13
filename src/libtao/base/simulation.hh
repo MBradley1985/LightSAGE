@@ -96,6 +96,11 @@ public:
 
     real_type redshift(unsigned snap) const;
 
+    /// Whether a snapshot holds galaxies (a SAGE run can write only some of
+    /// its snapshots; the rest are empty).  All do unless set.
+    bool has_galaxies(unsigned snap) const;
+    void set_has_galaxies(std::vector<bool> const& has);
+
     std::map<int, real_type> const& redshifts() const;
 
 protected:
@@ -107,6 +112,7 @@ protected:
     real_type _omega_r;
     real_type _omega_k;
     std::map<int, real_type> _zs;
+    std::vector<bool> _has_gals;
 };
 
 } // namespace tao

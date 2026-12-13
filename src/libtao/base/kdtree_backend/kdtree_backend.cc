@@ -357,6 +357,33 @@ tao::simulation const* kdtree_backend::load_simulation()
     auto* sim = new tao::simulation(
         _file.read<real_type>("cosmology/box_size"), _file.read<real_type>("cosmology/hubble"),
         _file.read<real_type>("cosmology/omega_m"), _file.read<real_type>("cosmology/omega_l"), zs);
+
+    // Which snapshots hold galaxies: a run can write only some of them (and
+    // sage2kdtree --zmax leaves the rest out); the cone's shells are drawn
+    // from these (lightcone::_recalc).
+    std::vector<bool> has(redshifts.size(), true);
+    for (size_t ii = 0; ii < redshifts.size(); ++ii)
+    {
+        std::string name = make_snapshot_name(ii);
+        if (!_file.has_link(name))
+        {
+            has[ii] = false;
+            continue;
+        }
+        hpc::h5::group grp = _file.group(name);
+        if (!grp.has_link("cell_counts"))
+        {
+            has[ii] = false;
+            continue;
+        }
+        std::vector<unsigned> counts;
+        grp.dataset("cell_counts") >> counts;
+        unsigned long long total = 0;
+        for (auto c : counts)
+            total += c;
+        has[ii] = total > 0;
+    }
+    sim->set_has_galaxies(has);
     set_simulation(sim);
     return sim;
 }

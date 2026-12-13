@@ -87,6 +87,13 @@ unsigned simulation::num_snapshots() const { return _zs.size(); }
 
 real_type simulation::redshift(unsigned snap) const { return _zs.at(snap); }
 
+bool simulation::has_galaxies(unsigned snap) const
+{
+    return _has_gals.empty() || (snap < _has_gals.size() && _has_gals[snap]);
+}
+
+void simulation::set_has_galaxies(std::vector<bool> const& has) { _has_gals = has; }
+
 std::map<int, real_type> const& simulation::redshifts() const { return _zs; }
 
 } // namespace tao

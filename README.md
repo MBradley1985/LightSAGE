@@ -1,3 +1,11 @@
+> **LightSAGE** is the build of
+> [sage-home/sage-lightcone](https://github.com/sage-home/sage-lightcone)
+> that [ViSAGE](https://github.com/MBradley1985/ViSAGE) uses to make
+> lightcones.  It is upstream plus a few fixes, each its own commit (spins
+> rotated with the box tiling, a build fix for newer libc++, and the SFR
+> field only for models that write its parts).  Releases ViSAGE relies on
+> are tagged `visage-N`.  All credit for the tool itself is upstream's.
+
 # TAO LIGHTCONE CLI #
 
 ## Description

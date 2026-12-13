@@ -364,6 +364,11 @@ private:
 
     unsigned _ppc;                      // Particles per cell for KD-tree
     bool _compress = false;             // gzip + shuffle the output (--compress)
+    double _zmax = -1.0;                // convert snapshots up to this redshift (--zmax)
+    // The snapshots --zmax keeps: those at z <= zmax and the next one above
+    // it (a cone's outermost shell reaches halfway to it).  Empty = all.
+    std::vector<bool> _keep_snap;
+    bool _kept(size_t snap) const { return _keep_snap.empty() || (snap < _keep_snap.size() && _keep_snap[snap]); }
     int _verb;                          // Verbosity level
     bool _build_central_galaxies_index; // Build CSR satellite index
     bool _no_arrays;                    // Skip 2D array fields
@@ -421,6 +426,9 @@ sage2kdtree_application::sage2kdtree_application(int argc, char* argv[])
                                     "Particles per cell for KD-tree")(
         "compress", hpc::po::bool_switch(&_compress)->default_value(false),
         "gzip + shuffle compress the KD-tree and its intermediate file (lossless)")(
+        "zmax", hpc::po::value<double>(&_zmax)->default_value(-1.0),
+        "convert only the snapshots a cone to this redshift needs (those at z <= zmax "
+        "and the next above); the rest are left empty, as snapshots SAGE didn't write")(
         "verbose,v", hpc::po::value<int>(&_verb)->default_value(1),
         "Verbosity level (0=quiet, 1=progress, 2=info, 3=debug)")(
         "centralgalaxies",
@@ -475,6 +483,27 @@ void sage2kdtree_application::phase1_direct_sage_to_snapshot()
 
     _load_param(_param_fn);
     _load_redshifts(_alist_fn);
+    if (_zmax >= 0.0)
+    {
+        // Snapshots run from high redshift (0) to low.
+        _keep_snap.assign(_redshifts.size(), false);
+        long above = -1;
+        for (size_t ii = 0; ii < _redshifts.size(); ++ii)
+        {
+            if (_redshifts[ii] <= _zmax + 1e-9)
+                _keep_snap[ii] = true;
+            else
+                above = static_cast<long>(ii); // the last (lowest-z) one above zmax
+        }
+        if (above >= 0)
+            _keep_snap[above] = true;
+        if (_verb && _comm->rank() == 0)
+        {
+            size_t n = std::count(_keep_snap.begin(), _keep_snap.end(), true);
+            std::cout << "  --zmax " << _zmax << ": converting " << n << " of "
+                      << _redshifts.size() << " snapshots" << std::endl;
+        }
+    }
 
     std::vector<hpc::fs::path> sage_files;
     if (hpc::fs::is_directory(_sage_dir))
@@ -705,7 +734,9 @@ void sage2kdtree_application::phase1_direct_sage_to_snapshot()
             try
             {
                 auto f = std::make_shared<hpc::h5::file>(sage_files[i].string(), H5F_ACC_RDONLY);
-                if (f->has_link(group_in))
+                // A snapshot --zmax leaves out is treated as one SAGE didn't
+                // write: empty.
+                if (_kept(snap) && f->has_link(group_in))
                 {
                     hpc::h5::group g;
                     g.open(*f, group_in);

@@ -16,6 +16,7 @@
 // along with libhpc.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "dataset.hh"
+#include "parallel.hh"
 #include "group.hh"
 #include <boost/algorithm/string.hpp>
 

@@ -19,6 +19,7 @@
 #define libhpc_h5_property_list_hh
 
 #include "dataspace.hh"
+#include "parallel.hh"
 #include "libhpc/mpi.hh"
 #include <boost/move/move.hpp>
 

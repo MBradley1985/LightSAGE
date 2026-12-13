@@ -16,6 +16,7 @@
 // along with libhpc.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "file.hh"
+#include "parallel.hh"
 
 namespace hpc
 {

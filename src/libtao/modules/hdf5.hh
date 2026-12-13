@@ -2,6 +2,7 @@
 #define tao_modules_hdf5_hh
 
 #include "libtao/base/batch.hh"
+#include "libtao/base/mandatory_fields.hh"
 #include "libtao/base/filter.hh"
 #include "libtao/base/module.hh"
 #include <libhpc/libhpc.hh>
@@ -479,6 +480,10 @@ public:
 
                 // Skip central_spatial_index unless central galaxies mode is active
                 if (field_name == "central_spatial_index" && !global_cli_dict._central_galaxies)
+                    continue;
+
+                // "sfr" is SfrDisk + SfrBulge: none for a model without them.
+                if (field_name == "sfr" && !has_sfr_parts(available_fields))
                     continue;
 
                 if (!exists)

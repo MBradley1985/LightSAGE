@@ -2,6 +2,7 @@
 #define tao_modules_lightcone_hh
 
 #include "libtao/base/base.hh"
+#include "libtao/base/mandatory_fields.hh"
 #include <boost/optional.hpp>
 #include <boost/property_tree/json_parser.hpp>
 #include <iostream>
@@ -373,6 +374,8 @@ protected:
             LOGILN("Adding calculated fields by default.");
             for (const auto& field : calculated_fields)
             {
+                if (field == "sfr" && !has_sfr_parts(all_field_names))
+                    continue;
                 _qry.add_output_field(field);
             }
         }
@@ -388,7 +391,9 @@ protected:
                                ::tolower);
 
                 // Allow known calculated fields even if not in input file
-                if (calculated_fields.count(field_lower) > 0)
+                // ("sfr" only from a model that writes disc and bulge SFRs)
+                if (calculated_fields.count(field_lower) > 0 &&
+                    (field_lower != "sfr" || has_sfr_parts(all_field_names)))
                 {
                     _qry.add_output_field(field);
                     return;

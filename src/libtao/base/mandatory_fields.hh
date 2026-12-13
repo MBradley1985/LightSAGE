@@ -1,6 +1,7 @@
 #ifndef tao_mandatory_fields_hh
 #define tao_mandatory_fields_hh
 
+#include <cctype>
 #include <set>
 #include <string>
 #include <vector>
@@ -85,6 +86,23 @@ std::set<std::string> get_kdtree_required_fields();
 
 /// Case-insensitive string comparison utility
 bool iequals(const std::string& a, const std::string& b);
+
+// True when `fields` (any case) hold SfrDisk and SfrBulge, the parts of the
+// calculated "sfr". A model without them (e.g. one writing a single total)
+// gets no "sfr" rather than an undefined one.
+inline bool has_sfr_parts(const std::vector<std::string>& fields)
+{
+    bool disk = false, bulge = false;
+    for (const auto& f : fields)
+    {
+        std::string l = f;
+        for (auto& c : l)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        disk = disk || l == "sfrdisk";
+        bulge = bulge || l == "sfrbulge";
+    }
+    return disk && bulge;
+}
 
 } // namespace tao
 

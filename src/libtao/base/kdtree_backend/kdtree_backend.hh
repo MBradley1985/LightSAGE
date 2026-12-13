@@ -712,8 +712,11 @@ protected:
             auto ra = _bat->template scalar<real_type>("ra");
             auto dec = _bat->template scalar<real_type>("dec");
             auto dist = _bat->template scalar<real_type>("distance");
-            auto disk_sfr = _bat->template scalar<real_type>("sfrdisk");
-            auto bulge_sfr = _bat->template scalar<real_type>("sfrbulge");
+            // A model that writes no disc and bulge SFRs gets no "sfr" (it
+            // is left out of the output; see lightcone.hh and hdf5.hh).
+            bool const has_sfr = _bat->has_field("sfrdisk") && _bat->has_field("sfrbulge");
+            auto disk_sfr = _bat->template scalar<real_type>(has_sfr ? "sfrdisk" : "sfr");
+            auto bulge_sfr = _bat->template scalar<real_type>(has_sfr ? "sfrbulge" : "sfr");
             auto sfr = _bat->template scalar<real_type>("sfr");
             // Note: global_index is only used in commented-out debug code
             // It may not be in data/ group if computed fields are filtered out
@@ -905,7 +908,8 @@ protected:
              }*/
 
                 // Combine disk and bulge SFRs.
-                sfr[ii] = disk_sfr[ii] + bulge_sfr[ii];
+                if (has_sfr)
+                    sfr[ii] = disk_sfr[ii] + bulge_sfr[ii];
             }
         }
     }

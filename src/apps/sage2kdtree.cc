@@ -365,6 +365,7 @@ private:
     unsigned _ppc;                      // Particles per cell for KD-tree
     bool _compress = false;             // gzip + shuffle the output (--compress)
     double _zmax = -1.0;                // convert snapshots up to this redshift (--zmax)
+    hpc::fs::path _tmpdir;              // intermediate files here (--tmpdir), removed after
     // The snapshots --zmax keeps: those at z <= zmax and the next one above
     // it (a cone's outermost shell reaches halfway to it).  Empty = all.
     std::vector<bool> _keep_snap;
@@ -429,6 +430,10 @@ sage2kdtree_application::sage2kdtree_application(int argc, char* argv[])
         "zmax", hpc::po::value<double>(&_zmax)->default_value(-1.0),
         "convert only the snapshots a cone to this redshift needs (those at z <= zmax "
         "and the next above); the rest are left empty, as snapshots SAGE didn't write")(
+        "tmpdir", hpc::po::value<hpc::fs::path>(&_tmpdir),
+        "write the intermediate files here (e.g. node-local disk such as $JOBFS; a "
+        "folder every rank can see) and remove them once the KD-tree is written; by "
+        "default they go next to the output and are kept")(
         "verbose,v", hpc::po::value<int>(&_verb)->default_value(1),
         "Verbosity level (0=quiet, 1=progress, 2=info, 3=debug)")(
         "centralgalaxies",
@@ -1128,15 +1133,30 @@ void sage2kdtree_application::operator()()
         metrics.push_back({"Phase 4", std::chrono::duration<double>(p4_end - p4_start).count(),
                            get_peak_rss_kb()});
 
+        // --tmpdir: scratch only; the KD-tree is all that's kept.
+        if (!_tmpdir.empty() && _comm->rank() == 0)
+        {
+            for (const auto& fn : {_depthfirst_fn, _enhanced_fn, _bysnap_fn})
+            {
+                boost::system::error_code ec;
+                hpc::fs::remove(fn, ec);
+            }
+        }
+
         // Success summary
         if (_verb && _comm->rank() == 0)
         {
             std::cout << "\n=== Conversion Complete ===" << std::endl;
             std::cout << "Final output: " << _output_fn << std::endl;
-            std::cout << "\nIntermediate files (for debugging):" << std::endl;
-            std::cout << "  - " << _depthfirst_fn << std::endl;
-            std::cout << "  - " << _enhanced_fn << std::endl;
-            std::cout << "  - " << _bysnap_fn << std::endl;
+            if (_tmpdir.empty())
+            {
+                std::cout << "\nIntermediate files (for debugging):" << std::endl;
+                std::cout << "  - " << _depthfirst_fn << std::endl;
+                std::cout << "  - " << _enhanced_fn << std::endl;
+                std::cout << "  - " << _bysnap_fn << std::endl;
+            }
+            else
+                std::cout << "\nIntermediate files: removed from " << _tmpdir << std::endl;
 
             // Performance Report
             std::cout << "\n=== Performance Breakdown ===" << std::endl;
@@ -1197,7 +1217,7 @@ void sage2kdtree_application::operator()()
 
 void sage2kdtree_application::_setup_intermediate_paths()
 {
-    hpc::fs::path output_dir = _output_fn.parent_path();
+    hpc::fs::path output_dir = _tmpdir.empty() ? _output_fn.parent_path() : _tmpdir;
     std::string base_stem = _output_fn.stem().string();
 
     // Remove -kdtree suffix if present

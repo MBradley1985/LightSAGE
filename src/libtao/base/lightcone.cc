@@ -1,3 +1,4 @@
+#include <limits>
 #include "lightcone.hh"
 #include "lightcone_tile_iterator.hh"
 #include <libhpc/numerics/clip.hh>
@@ -244,33 +245,83 @@ void lightcone::_recalc()
         hpc::deallocate(_dist_bins);
         hpc::deallocate(_snap_bins);
         hpc::deallocate(_z_bins);
-        unsigned first, last;
+        // Each snapshot fills the shell of comoving distance nearer to it
+        // than to its neighbours: its edges lie halfway (in distance)
+        // between it and the snapshots either side, so a galaxy is drawn
+        // from the snapshot nearest in time to where it is seen, at most
+        // half an output spacing away (Kitzbichler & White 2007, MNRAS
+        // 376, 2, sec. 2.4.2).  Snapshots are in order of decreasing
+        // redshift.
+        auto dist_of = [this](real_type z) {
+            return hpc::num::redshift_to_comoving_distance(z, 1000, _sim->hubble(),
+                                                           _sim->omega_l(), _sim->omega_m());
+        };
+        auto z_of = [&dist_of](real_type d) {
+            real_type lo = 0.0, hi = 1.0;
+            while (dist_of(hi) < d && hi < 1e3)
+                hi *= 2.0;
+            for (int it = 0; it < 100; ++it)
+            {
+                real_type mid = 0.5 * (lo + hi);
+                (dist_of(mid) < d ? lo : hi) = mid;
+            }
+            return 0.5 * (lo + hi);
+        };
+        unsigned ns = _sim->num_snapshots();
+        std::vector<real_type> snap_d(ns);
+        for (unsigned kk = 0; kk < ns; ++kk)
+            snap_d[kk] = dist_of(_sim->redshift(kk));
+        real_type inf = std::numeric_limits<real_type>::infinity();
+        auto far_edge = [&](unsigned kk) {
+            return kk == 0 ? inf : 0.5 * (snap_d[kk - 1] + snap_d[kk]);
+        };
+        auto near_edge = [&](unsigned kk) {
+            return kk + 1 == ns ? 0.0 : 0.5 * (snap_d[kk] + snap_d[kk + 1]);
+        };
+        real_type d_lo = dist_of(_z[0]), d_hi = dist_of(_z[1]);
+        unsigned first = ns, last = 0;
+        for (unsigned kk = 0; kk < ns; ++kk)
         {
-            unsigned ii = 0;
-            unsigned ns = _sim->num_snapshots();
-            while (ii < ns && _sim->redshift(ii) > _z[1])
-                ++ii;
-            first = ii;
-            while (ii < ns && _sim->redshift(ii) > _z[0])
-                ++ii;
-            last = ii + 1;
+            if (far_edge(kk) > d_lo && near_edge(kk) < d_hi)
+            {
+                first = std::min(first, kk);
+                last = kk + 1;
+            }
+        }
+        if (first >= last)
+        {
+            first = 0;
+            last = 1;
         }
 
-        // Store the distances.
+        // Store the distances (far to near) and their redshifts.
         hpc::reallocate(_dist_bins, last - first + 1);
         hpc::reallocate(_snap_bins, last - first);
         hpc::reallocate(_z_bins, last - first + 1);
-        _z_bins.back() = std::min(_sim->redshift(0), _z[0]);
-        _dist_bins.back() = hpc::num::redshift_to_comoving_distance(
-            _z_bins.back(), 1000, _sim->hubble(), _sim->omega_l(), _sim->omega_m());
-        _z_bins.front() = std::max(_sim->redshift(_sim->num_snapshots() - 1), _z[1]);
-        _dist_bins.front() = hpc::num::redshift_to_comoving_distance(
-            _z_bins.front(), 1000, _sim->hubble(), _sim->omega_l(), _sim->omega_m());
+        if (far_edge(first) >= d_hi)
+        {
+            _dist_bins.front() = d_hi;
+            _z_bins.front() = _z[1];
+        }
+        else
+        {
+            _dist_bins.front() = far_edge(first);
+            _z_bins.front() = z_of(_dist_bins.front());
+        }
+        if (near_edge(last - 1) <= d_lo)
+        {
+            _dist_bins.back() = d_lo;
+            _z_bins.back() = _z[0];
+        }
+        else
+        {
+            _dist_bins.back() = near_edge(last - 1);
+            _z_bins.back() = z_of(_dist_bins.back());
+        }
         for (unsigned ii = 1; ii < _dist_bins.size() - 1; ++ii)
         {
-            _z_bins[ii] = _sim->redshift(first + ii - 1);
-            _dist_bins[ii] = hpc::num::redshift_to_comoving_distance(
-                _z_bins[ii], 1000, _sim->hubble(), _sim->omega_l(), _sim->omega_m());
+            _dist_bins[ii] = far_edge(first + ii);
+            _z_bins[ii] = z_of(_dist_bins[ii]);
         }
         for (unsigned ii = 0; ii < _snap_bins.size(); ++ii)
             _snap_bins[ii] = first + ii;

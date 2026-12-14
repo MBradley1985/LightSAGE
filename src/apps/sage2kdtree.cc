@@ -13,6 +13,7 @@
  * Intermediate files are written for debugging purposes.
  */
 
+#include <fnmatch.h>
 #include <algorithm>
 #include <boost/range/algorithm/fill.hpp>
 #include <cctype>
@@ -373,6 +374,14 @@ private:
     int _verb;                          // Verbosity level
     bool _build_central_galaxies_index; // Build CSR satellite index
     bool _no_arrays;                    // Skip 2D array fields
+    std::vector<std::string> _exclude;  // Skip fields matching these patterns (--exclude)
+    bool _excluded(const std::string& name) const
+    {
+        for (const auto& pat : _exclude)
+            if (fnmatch(pat.c_str(), name.c_str(), 0) == 0)
+                return true;
+        return false;
+    }
 
     // Phase 4 field-ndims cache: built once during dataset creation, reused per-snapshot.
     // Eliminates O(n_snapshots × n_fields) simple_extent_num_dims() calls in _write_attributes.
@@ -440,7 +449,10 @@ sage2kdtree_application::sage2kdtree_application(int argc, char* argv[])
         hpc::po::bool_switch(&_build_central_galaxies_index)->default_value(false),
         "Build central galaxies satellite lookup index")(
         "noarrays", hpc::po::bool_switch(&_no_arrays)->default_value(false),
-        "Skip 2D array fields from SAGE output (e.g. SFHMassBulge, SFHMassDisk)");
+        "Skip 2D array fields from SAGE output (e.g. SFHMassBulge, SFHMassDisk)")(
+        "exclude", hpc::po::value<std::vector<std::string>>(&_exclude)->multitoken(),
+        "Skip the fields whose names match these shell patterns (e.g. 'Disc*' for "
+        "DarkSAGE's per-annulus arrays); the others, histories included, are kept");
 
     // Allow positional arguments
     positional_options().add("sage", 1);
@@ -867,7 +879,7 @@ void sage2kdtree_application::phase1_direct_sage_to_snapshot()
                 hpc::h5::dataspace sp = ds.dataspace();
                 int ndims = sp.simple_extent_num_dims();
                 m.ndims = ndims;
-                if (ndims > 2)
+                if (ndims > 2 || _excluded(fname))
                 {
                     m.skip = true;
                 }
@@ -912,7 +924,10 @@ void sage2kdtree_application::phase1_direct_sage_to_snapshot()
                     is_array_field = m.skip;
                     if (is_array_field && _verb >= 1)
                     {
-                        if (m.ndims > 2)
+                        if (_excluded(fname))
+                            std::cout << "    → Skipping field: " << fname << " (--exclude)"
+                                      << std::endl;
+                        else if (m.ndims > 2)
                             std::cout << "    → Skipping field: " << fname << " (ndims=" << m.ndims
                                       << " > 2, not supported)" << std::endl;
                         else

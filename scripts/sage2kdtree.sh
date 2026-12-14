@@ -6,7 +6,9 @@ export MY_ROOT=$(cd "${MY_INVOKING_SCRIPTS_DIRECTORY}/.." && pwd)
 
 if [[ "$OSTYPE" == "darwin"* ]]; then
     source "${MY_ROOT}/setup_mac.sh"
-else
+elif [ -z "${LIGHTSAGE_KEEP_MODULES:-}" ]; then
+    # (LIGHTSAGE_KEEP_MODULES set: the caller has loaded the modules this
+    # build was made with, e.g. ViSAGE's jobs for the site; keep them.)
     module purge &> /dev/null
     module load gcc/12.2.0
     module load boost/1.81.0

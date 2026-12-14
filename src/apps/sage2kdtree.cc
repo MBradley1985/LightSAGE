@@ -366,6 +366,7 @@ private:
     unsigned _ppc;                      // Particles per cell for KD-tree
     bool _compress = false;             // gzip + shuffle the output (--compress)
     double _zmax = -1.0;                // convert snapshots up to this redshift (--zmax)
+    std::string _snaps;                 // convert only snapshots A-B (--snaps)
     hpc::fs::path _tmpdir;              // intermediate files here (--tmpdir), removed after
     // The snapshots --zmax keeps: those at z <= zmax and the next one above
     // it (a cone's outermost shell reaches halfway to it).  Empty = all.
@@ -439,6 +440,10 @@ sage2kdtree_application::sage2kdtree_application(int argc, char* argv[])
         "zmax", hpc::po::value<double>(&_zmax)->default_value(-1.0),
         "convert only the snapshots a cone to this redshift needs (those at z <= zmax "
         "and the next above); the rest are left empty, as snapshots SAGE didn't write")(
+        "snaps", hpc::po::value<std::string>(&_snaps),
+        "convert only snapshots A-B (with --zmax: those it keeps in A-B); the rest are "
+        "left empty.  Separate runs over separate ranges, one per rank, build a "
+        "KD-tree in parts that ViSAGE joins")(
         "tmpdir", hpc::po::value<hpc::fs::path>(&_tmpdir),
         "write the intermediate files here (e.g. node-local disk such as $JOBFS; a "
         "folder every rank can see) and remove them once the KD-tree is written; by "
@@ -518,6 +523,23 @@ void sage2kdtree_application::phase1_direct_sage_to_snapshot()
         {
             size_t n = std::count(_keep_snap.begin(), _keep_snap.end(), true);
             std::cout << "  --zmax " << _zmax << ": converting " << n << " of "
+                      << _redshifts.size() << " snapshots" << std::endl;
+        }
+    }
+    if (!_snaps.empty())
+    {
+        auto dash = _snaps.find('-');
+        long lo = std::stol(_snaps.substr(0, dash));
+        long hi = dash == std::string::npos ? lo : std::stol(_snaps.substr(dash + 1));
+        if (_keep_snap.empty())
+            _keep_snap.assign(_redshifts.size(), true);
+        for (size_t ii = 0; ii < _keep_snap.size(); ++ii)
+            if (static_cast<long>(ii) < lo || static_cast<long>(ii) > hi)
+                _keep_snap[ii] = false;
+        if (_verb && _comm->rank() == 0)
+        {
+            size_t n = std::count(_keep_snap.begin(), _keep_snap.end(), true);
+            std::cout << "  --snaps " << _snaps << ": converting " << n << " of "
                       << _redshifts.size() << " snapshots" << std::endl;
         }
     }

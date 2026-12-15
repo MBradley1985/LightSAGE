@@ -1203,7 +1203,9 @@ void sage2kdtree_application::operator()()
         {
             std::cout << "\n=== Conversion Complete ===" << std::endl;
             std::cout << "Final output: " << _output_fn << std::endl;
-            if (_tmpdir.empty())
+            if (_stage == "build")
+                std::cout << "\nIntermediate files: removed" << std::endl;
+            else if (_tmpdir.empty())
             {
                 std::cout << "\nIntermediate files (for debugging):" << std::endl;
                 std::cout << "  - " << _depthfirst_fn << std::endl;

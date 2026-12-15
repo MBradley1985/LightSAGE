@@ -1796,6 +1796,14 @@ void sage2kdtree_application::_copy_header_to_output()
     try
     {
         hpc::h5::file out_file(_output_fn.string(), H5F_ACC_TRUNC);
+        if (!out_file.is_open())
+        {
+            // Another process has it open (HDF5 file lock), or no write
+            // access: stop now, not write a broken KD-tree.
+            std::cerr << "Error: cannot create " << _output_fn.string()
+                      << " (another process may have it open)" << std::endl;
+            MPI_Abort(MPI_COMM_WORLD, 1);
+        }
 
         // 2. Find a valid SAGE HDF5 input file that contains the Header group
         hpc::fs::path sage_file_path;
@@ -1893,6 +1901,11 @@ void sage2kdtree_application::phase4_build_kdtree_index()
     // Open collectively with RDWR (file must exist now)
     // Use H5F_ACC_RDWR to preserve the Header we just copied
     hpc::h5::file out_file(_output_fn.string(), H5F_ACC_RDWR, *_comm);
+    if (!out_file.is_open())
+    {
+        std::cerr << "Error: cannot open " << _output_fn.string() << std::endl;
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
 
     // Note: Don't create groups explicitly - HDF5 will auto-create them
     // when we create datasets with paths like "lightcone/data" or "data/posx"

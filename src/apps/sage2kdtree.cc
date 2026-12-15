@@ -367,6 +367,7 @@ private:
     bool _compress = false;             // gzip + shuffle the output (--compress)
     double _zmax = -1.0;                // convert snapshots up to this redshift (--zmax)
     std::string _snaps;                 // convert only snapshots A-B (--snaps)
+    std::string _stage = "all";         // all, read (phase 1) or build (phase 4)
     hpc::fs::path _tmpdir;              // intermediate files here (--tmpdir), removed after
     // The snapshots --zmax keeps: those at z <= zmax and the next one above
     // it (a cone's outermost shell reaches halfway to it).  Empty = all.
@@ -440,6 +441,11 @@ sage2kdtree_application::sage2kdtree_application(int argc, char* argv[])
         "zmax", hpc::po::value<double>(&_zmax)->default_value(-1.0),
         "convert only the snapshots a cone to this redshift needs (those at z <= zmax "
         "and the next above); the rest are left empty, as snapshots SAGE didn't write")(
+        "stage", hpc::po::value<std::string>(&_stage)->default_value("all"),
+        "all (default); read: only the by-snapshot file (phase 1, kept); build: only "
+        "the KD-tree from that file (phase 4), which is then removed.  Reading waits on "
+        "the filesystem, building needs the memory: as two jobs each can be sized for "
+        "its own work")(
         "snaps", hpc::po::value<std::string>(&_snaps),
         "convert only snapshots A-B (with --zmax: those it keeps in A-B); the rest are "
         "left empty.  Separate runs over separate ranges, one per rank, build a "
@@ -1146,12 +1152,24 @@ void sage2kdtree_application::operator()()
             std::cout << "=== Phase 1 (Direct): SAGE HDF5 → Snapshot Organized ===" << std::endl;
         }
         auto p1_start = std::chrono::high_resolution_clock::now();
-        phase1_direct_sage_to_snapshot();
+        if (_stage != "build")
+            phase1_direct_sage_to_snapshot();
+        else if (!hpc::fs::exists(_bysnap_fn))
+            throw PipelineException(1, "--stage build: no " + _bysnap_fn.string() +
+                                           " (run --stage read first)");
         _comm->barrier();
         auto p1_end = std::chrono::high_resolution_clock::now();
         metrics.push_back({"Phase 1 (Direct)",
                            std::chrono::duration<double>(p1_end - p1_start).count(),
                            get_peak_rss_kb()});
+        if (_stage == "read")
+        {
+            if (_verb && _comm->rank() == 0)
+                std::cout << "  → Written (kept for --stage build): " << _bysnap_fn
+                          << "\n  Phase 1: " << metrics.back().duration << " s, peak "
+                          << metrics.back().peak_rss / 1024 << " MB" << std::endl;
+            return;
+        }
 
         if (_verb && _comm->rank() == 0)
         {
@@ -1170,8 +1188,8 @@ void sage2kdtree_application::operator()()
         metrics.push_back({"Phase 4", std::chrono::duration<double>(p4_end - p4_start).count(),
                            get_peak_rss_kb()});
 
-        // --tmpdir: scratch only; the KD-tree is all that's kept.
-        if (!_tmpdir.empty() && _comm->rank() == 0)
+        // --tmpdir, or a build from a kept file: the KD-tree is all that's kept.
+        if ((!_tmpdir.empty() || _stage == "build") && _comm->rank() == 0)
         {
             for (const auto& fn : {_depthfirst_fn, _enhanced_fn, _bysnap_fn})
             {

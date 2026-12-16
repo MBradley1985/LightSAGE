@@ -368,6 +368,14 @@ public:
 
     virtual ~hdf5() {}
 
+    // Everything this rank wrote, on disk before rank 0 gathers the ranks'
+    // files (one flush, not one each batch).
+    virtual void finalise()
+    {
+        if (_file.is_open())
+            _file.flush();
+    }
+
     ///
     ///
     ///
@@ -1039,8 +1047,12 @@ public:
         }
 
         // Flush the file here. I want to be sure that all records have
-        // been written before potentially checkpointing.
+        // been written before potentially checkpointing.  Only then: each
+        // flush rewrites every column's part-filled compressed chunk, so
+        // flushing every batch wrote the cone several times over.
+#ifndef NO_CHECKPOINT
         _file.flush();
+#endif
     }
 
     virtual void log_metrics()

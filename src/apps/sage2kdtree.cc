@@ -48,9 +48,11 @@ using namespace ::hpc;
 
 // --compress: the KD-tree (a full re-indexed copy of the run) and its
 // intermediate by-snapshot file chunked, shuffled and gzipped (level 1, as
-// the cone), so a big run's peak disk use doesn't blow up.  Chunks stay
-// under HDF5's 1 MB chunk cache.  Without it the datasets are contiguous, as
-// before.  Lossless.
+// the cone), so a big run's peak disk use doesn't blow up.  Chunks of 16 kB:
+// the cone reads a KD-tree cell (~1000 rows) at a time and HDF5 reads a whole
+// chunk for any row of it, so 1 MB chunks (262,144 rows of a float) made it
+// read the KD-tree ~3x over; 16 kB keeps that near the cells themselves for
+// 1% more disk.  Without it the datasets are contiguous, as before.  Lossless.
 static hpc::h5::property_list kd_create_props(bool compress, hsize_t n_rows, hsize_t n_cols,
                                               size_t elem_bytes)
 {
@@ -66,7 +68,7 @@ static hpc::h5::property_list kd_create_props(bool compress, hsize_t n_rows, hsi
     hpc::h5::property_list props(H5P_DATASET_CREATE);
     hsize_t row_bytes = std::max<hsize_t>(1, elem_bytes * std::max<hsize_t>(n_cols, 1));
     hsize_t rows =
-        std::max<hsize_t>(1, std::min<hsize_t>(n_rows, std::max<hsize_t>(64, (1u << 20) / row_bytes)));
+        std::max<hsize_t>(1, std::min<hsize_t>(n_rows, std::max<hsize_t>(64, (1u << 14) / row_bytes)));
     if (n_cols > 0)
     {
         hsize_t chunk[2] = {rows, n_cols};

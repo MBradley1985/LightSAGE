@@ -34,6 +34,7 @@
 #include <string>
 #include <sys/resource.h>
 #include <unordered_map>
+#include <limits>
 #include <vector>
 
 #ifdef __APPLE__
@@ -297,6 +298,27 @@ std::string h5_group_obj_name(hid_t gid, hsize_t idx)
 //==============================================================================
 // Main Application Class
 //==============================================================================
+
+// A dataset's element size and type as stored.  (libhpc's dataset::datatype()
+// gives native_float for a double dataset, which would narrow, e.g., a
+// luminosity in erg/s beyond float32's range to infinity.)
+static size_t stored_size(hid_t loc, const std::string& name)
+{
+    hid_t d = H5Dopen2(loc, name.c_str(), H5P_DEFAULT);
+    hid_t t = H5Dget_type(d);
+    size_t sz = H5Tget_size(t);
+    H5Tclose(t);
+    H5Dclose(d);
+    return sz;
+}
+
+static hpc::h5::datatype stored_type(hid_t loc, const std::string& name,
+                                     const hpc::h5::dataset& ds)
+{
+    if (ds.type_class() == H5T_FLOAT && stored_size(loc, name) == 8)
+        return hpc::h5::datatype::native_double;
+    return ds.datatype();
+}
 
 class sage2kdtree_application : public hpc::mpi::application
 {
@@ -615,6 +637,33 @@ void sage2kdtree_application::phase1_direct_sage_to_snapshot()
 
     std::sort(sage_files.begin(), sage_files.end());
 
+    // SAGE26's SED post-processing (MentariSEDOn) writes each task's light
+    // beside its model file, <FileNameGalaxies>_sed_<task>.hdf5: the same
+    // Snap_N groups, the galaxies in the same rows.  Its per-galaxy columns
+    // are read as more fields of that file (GalaxyIndex checked to match).
+    std::vector<hpc::fs::path> sed_files(sage_files.size());
+    for (size_t k = 0; k < sage_files.size(); ++k)
+    {
+        const auto& path = sage_files[k];
+        std::string stem = path.stem().string();
+        std::string prefix = _file_name_galaxies + "_";
+        if (stem.size() > prefix.size() && stem.compare(0, prefix.size(), prefix) == 0)
+        {
+            hpc::fs::path cand = path.parent_path() /
+                                 (prefix + "sed_" + stem.substr(prefix.size()) +
+                                  path.extension().string());
+            if (hpc::fs::exists(cand))
+                sed_files[k] = cand;
+        }
+    }
+    if (_verb && _comm->rank() == 0)
+    {
+        size_t n_sed = std::count_if(sed_files.begin(), sed_files.end(),
+                                     [](const hpc::fs::path& q) { return !q.empty(); });
+        if (n_sed)
+            std::cout << "  → SED files (SAGE26 MentariSEDOn): " << n_sed << std::endl;
+    }
+
     int n_files = sage_files.size();
     int size = _comm->size();
     int rank = _comm->rank();
@@ -747,19 +796,99 @@ void sage2kdtree_application::phase1_direct_sage_to_snapshot()
         }
     }
 
-    // Field metadata cache: built once from the first non-empty snapshot and reused
-    // for all subsequent snapshots.  ndims, n_cols, and element type are constant
-    // across snapshots, so querying HDF5 once per field (not once per field per
-    // snapshot) eliminates O(n_snapshots × n_fields) redundant H5Dopen/H5Gopen calls.
+    // Every field any snapshot of any file has, in the order first met, with
+    // its shape and type.  Each snapshot then gets the same fields, those it
+    // lacks (a field added after the run, by post-processing, to some
+    // snapshots or files) filled with NaN (0 for an integer field), so a
+    // field missing somewhere isn't dropped from the whole cone, and its
+    // values stay with their own galaxies.  Metadata only: one open of each
+    // file, the same on every rank.
     struct FieldMeta
     {
-        int type_code = 0; // 0=float, 1=int, 2=llong
+        int type_code = 0; // 0=float, 1=int, 2=llong, 3=double
         int ndims = 1;
         hsize_t n_cols = 0; // 0 for 1D fields
         bool skip = false;
     };
     std::unordered_map<std::string, FieldMeta> meta_cache;
-    bool meta_cache_built = false;
+    std::vector<std::string> all_fields;
+    auto add_field = [&](hpc::h5::group& g, const std::string& fname)
+    {
+        if (meta_cache.count(fname))
+            return;
+        FieldMeta m;
+        hpc::h5::dataset ds = g.dataset(fname);
+        hpc::h5::dataspace sp = ds.dataspace();
+        int ndims = sp.simple_extent_num_dims();
+        m.ndims = ndims;
+        if (ndims > 2 || _excluded(fname))
+        {
+            m.skip = true;
+        }
+        else if (ndims == 2)
+        {
+            m.skip = _no_arrays;
+            if (!m.skip)
+            {
+                std::vector<hsize_t> dims(2);
+                sp.simple_extent_dims<std::vector<hsize_t>>(dims);
+                m.n_cols = dims[1];
+            }
+        }
+        if (!m.skip)
+        {
+            H5T_class_t cls = ds.type_class();
+            size_t sz = stored_size(g.id(), fname);
+            if (cls == H5T_INTEGER)
+                m.type_code = (sz == 8) ? 2 : 1;
+            else if (sz == 8)
+                m.type_code = 3; // e.g. luminosities in erg/s, beyond float32
+        }
+        meta_cache[fname] = m;
+        all_fields.push_back(fname);
+    };
+    for (size_t k = 0; k < sage_files.size(); ++k)
+    {
+        hpc::h5::file f(sage_files[k].string(), H5F_ACC_RDONLY);
+        std::shared_ptr<hpc::h5::file> fs;
+        if (!sed_files[k].empty())
+            fs = std::make_shared<hpc::h5::file>(sed_files[k].string(), H5F_ACC_RDONLY);
+        for (size_t snap = 0; snap < _redshifts.size(); ++snap)
+        {
+            std::string gname = "Snap_" + std::to_string(snap);
+            if (!f.has_link(gname))
+                continue;
+            hpc::h5::group g;
+            g.open(f, gname);
+            hsize_t num_objs = 0;
+            H5Gget_num_objs(g.id(), &num_objs);
+            for (hsize_t o = 0; o < num_objs; ++o)
+                add_field(g, h5_group_obj_name(g.id(), o));
+            if (!fs || !fs->has_link(gname) || !g.has_link("GalaxyIndex"))
+                continue;
+            hsize_t n_gal = g.dataset("GalaxyIndex").dataspace().size();
+            hpc::h5::group gs;
+            gs.open(*fs, gname);
+            H5Gget_num_objs(gs.id(), &num_objs);
+            for (hsize_t o = 0; o < num_objs; ++o)
+            {
+                std::string fname = h5_group_obj_name(gs.id(), o);
+                if (fname == "GalaxyIndex" || fname == "Wavelength")
+                    continue; // (the rows' check; the spectra's grid, not per galaxy)
+                hpc::h5::dataspace sp = gs.dataset(fname).dataspace();
+                // Only per-galaxy columns: e.g. its Wavelength (one per
+                // snapshot) is not a field.
+                int nd = sp.simple_extent_num_dims();
+                if (nd < 1 || nd > 2)
+                    continue;
+                std::vector<hsize_t> dims(nd);
+                sp.simple_extent_dims<std::vector<hsize_t>>(dims);
+                if (dims[0] != n_gal)
+                    continue;
+                add_field(gs, fname);
+            }
+        }
+    }
 
     for (size_t snap = 0; snap < _redshifts.size(); ++snap)
     {
@@ -773,6 +902,8 @@ void sage2kdtree_application::phase1_direct_sage_to_snapshot()
 
         unsigned long long local_gals = 0;
         std::vector<std::shared_ptr<hpc::h5::file>> open_files;
+        std::vector<std::shared_ptr<hpc::h5::file>> open_sed; // its SED file, or null
+        std::vector<hsize_t> file_counts; // galaxies in each open file
         std::vector<int> valid_file_indices;
         std::string representative_field; // Track which field was used for counting
 
@@ -808,6 +939,37 @@ void sage2kdtree_application::phase1_direct_sage_to_snapshot()
                         hsize_t this_count = d.dataspace().size();
                         local_gals += this_count;
                         open_files.push_back(f);
+                        file_counts.push_back(this_count);
+                        std::shared_ptr<hpc::h5::file> fsed;
+                        if (!sed_files[i].empty())
+                        {
+                            fsed = std::make_shared<hpc::h5::file>(sed_files[i].string(),
+                                                                   H5F_ACC_RDONLY);
+                            if (!fsed->has_link(group_in))
+                                fsed.reset();
+                        }
+                        if (fsed && g.has_link("GalaxyIndex"))
+                        {
+                            // The SED file's rows must be this file's galaxies.
+                            hpc::h5::group gs;
+                            gs.open(*fsed, group_in);
+                            if (gs.has_link("GalaxyIndex"))
+                            {
+                                std::vector<long long> a(this_count), b(this_count);
+                                hpc::h5::dataset da = g.dataset("GalaxyIndex");
+                                hpc::h5::dataset db = gs.dataset("GalaxyIndex");
+                                if (db.dataspace().size() != this_count)
+                                    throw PipelineException(
+                                        1, "SED file rows don't match: " + sed_files[i].string());
+                                da.read(a.data(), hpc::h5::datatype::native_llong);
+                                db.read(b.data(), hpc::h5::datatype::native_llong);
+                                if (a != b)
+                                    throw PipelineException(
+                                        1, "SED file galaxies don't match its model file: " +
+                                               sed_files[i].string() + " " + group_in);
+                            }
+                        }
+                        open_sed.push_back(fsed);
                         valid_file_indices.push_back(i);
 
                         if (representative_field.empty())
@@ -865,14 +1027,7 @@ void sage2kdtree_application::phase1_direct_sage_to_snapshot()
 
         std::vector<std::string> fields;
         if (!open_files.empty())
-        {
-            hpc::h5::group g;
-            g.open(*open_files[0], group_in);
-            hsize_t num_objs = 0;
-            H5Gget_num_objs(g.id(), &num_objs);
-            for (hsize_t o = 0; o < num_objs; ++o)
-                fields.push_back(h5_group_obj_name(g.id(), o));
-        }
+            fields = all_fields;
 
         int info_rank = -1;
         if (!fields.empty())
@@ -897,47 +1052,9 @@ void sage2kdtree_application::phase1_direct_sage_to_snapshot()
                       _comm->mpi_comm());
         }
 
-        // Build the field metadata cache from this snapshot (first non-empty one).
-        if (!meta_cache_built && rank == global_info_rank && !open_files.empty())
-        {
-            hpc::h5::group g;
-            g.open(*open_files[0], group_in);
-            for (const auto& fname : fields)
-            {
-                FieldMeta m;
-                hpc::h5::dataset ds = g.dataset(fname);
-                hpc::h5::dataspace sp = ds.dataspace();
-                int ndims = sp.simple_extent_num_dims();
-                m.ndims = ndims;
-                if (ndims > 2 || _excluded(fname))
-                {
-                    m.skip = true;
-                }
-                else if (ndims == 2)
-                {
-                    m.skip = _no_arrays;
-                    if (!m.skip)
-                    {
-                        std::vector<hsize_t> dims(2);
-                        sp.simple_extent_dims<std::vector<hsize_t>>(dims);
-                        m.n_cols = dims[1];
-                    }
-                }
-                if (!m.skip)
-                {
-                    H5T_class_t cls = ds.type_class();
-                    size_t sz = H5Tget_size(ds.datatype().id());
-                    if (cls == H5T_INTEGER)
-                        m.type_code = (sz == 8) ? 2 : 1;
-                }
-                meta_cache[fname] = m;
-            }
-            meta_cache_built = true;
-        }
-
         for (const auto& fname : fields)
         {
-            // Look up field metadata from cache (built once from first non-empty snapshot).
+            // Look up field metadata (from the scan of every file above).
             bool is_array_field = false;
             int ndims_val = 1;
             hsize_t n_cols = 0; // >0 for 2D array fields
@@ -979,9 +1096,11 @@ void sage2kdtree_application::phase1_direct_sage_to_snapshot()
                     hpc::h5::dataspace sp = ds.dataspace();
                     ndims_val = sp.simple_extent_num_dims();
                     H5T_class_t cls = ds.type_class();
-                    size_t sz = H5Tget_size(ds.datatype().id());
+                    size_t sz = stored_size(g.id(), fname);
                     if (cls == H5T_INTEGER)
                         type_code = (sz == 8) ? 2 : 1;
+                    else if (sz == 8)
+                        type_code = 3;
                 }
             }
 
@@ -1007,6 +1126,8 @@ void sage2kdtree_application::phase1_direct_sage_to_snapshot()
                 type = hpc::h5::datatype::native_int;
             else if (type_code == 2)
                 type = hpc::h5::datatype::native_llong;
+            else if (type_code == 3)
+                type = hpc::h5::datatype::native_double;
             else
                 type = hpc::h5::datatype::native_float;
 
@@ -1029,13 +1150,58 @@ void sage2kdtree_application::phase1_direct_sage_to_snapshot()
             if (my_count > 0 && !open_files.empty())
             {
                 unsigned long long current_offset = my_offset;
-                for (auto& fptr : open_files)
+                for (size_t fi = 0; fi < open_files.size(); ++fi)
                 {
                     hpc::h5::group g;
-                    g.open(*fptr, group_in);
-                    if (g.has_link(fname))
+                    g.open(*open_files[fi], group_in);
+                    hpc::h5::group gs;
+                    bool in_sed = false;
+                    if (!g.has_link(fname) && open_sed[fi] && fname != "GalaxyIndex")
                     {
-                        hpc::h5::dataset src = g.dataset(fname);
+                        gs.open(*open_sed[fi], group_in);
+                        in_sed = gs.has_link(fname);
+                    }
+                    if (!g.has_link(fname) && !in_sed)
+                    {
+                        // This file has no such field in this snapshot: its
+                        // galaxies get NaN (0 for an integer field), and the
+                        // next file's rows still go to their own galaxies.
+                        hsize_t n_rows = file_counts[fi];
+                        if (n_rows > 0)
+                        {
+                            hsize_t width = (ndims_val == 2) ? n_cols : 1;
+                            size_t el_size = H5Tget_size(type.id());
+                            std::vector<char> buf(n_rows * width * el_size, 0);
+                            if (type_code == 0)
+                                std::fill_n(reinterpret_cast<float*>(buf.data()), n_rows * width,
+                                            std::numeric_limits<float>::quiet_NaN());
+                            else if (type_code == 3)
+                                std::fill_n(reinterpret_cast<double*>(buf.data()), n_rows * width,
+                                            std::numeric_limits<double>::quiet_NaN());
+                            std::vector<hsize_t> empty_v;
+                            hpc::h5::dataspace file_space = dset.dataspace();
+                            if (ndims_val == 2)
+                            {
+                                std::vector<hsize_t> start2 = {current_offset, 0};
+                                std::vector<hsize_t> count2 = {n_rows, n_cols};
+                                file_space.select_hyperslab<std::vector<hsize_t>>(
+                                    H5S_SELECT_SET, count2, start2, empty_v, empty_v);
+                            }
+                            else
+                            {
+                                std::vector<hsize_t> start = {current_offset};
+                                std::vector<hsize_t> count_vec = {n_rows};
+                                file_space.select_hyperslab<std::vector<hsize_t>>(
+                                    H5S_SELECT_SET, count_vec, start, empty_v, empty_v);
+                            }
+                            hpc::h5::dataspace mem(n_rows * width);
+                            dset.write(buf.data(), type, mem, file_space);
+                        }
+                        current_offset += n_rows;
+                        continue;
+                    }
+                    {
+                        hpc::h5::dataset src = in_sed ? gs.dataset(fname) : g.dataset(fname);
                         std::vector<hsize_t> empty_v;
 
                         if (ndims_val == 2)
@@ -2078,7 +2244,7 @@ void sage2kdtree_application::phase4_build_kdtree_index()
 
                     // Open the field dataset to get its type and shape
                     hpc::h5::dataset field_ds = snap_file.dataset(field_path);
-                    hpc::h5::datatype field_type = field_ds.datatype();
+                    hpc::h5::datatype field_type = stored_type(snap_group.id(), field_name, field_ds);
 
                     // Create data/* dataset - shape depends on field dimensionality.
                     // Cache ndims here so _write_attributes() can reuse it without re-querying
@@ -2415,7 +2581,7 @@ void sage2kdtree_application::_write_attributes(hpc::h5::file& file, std::string
 
         // Open the field dataset
         hpc::h5::dataset field_ds = file.dataset(field_path);
-        hpc::h5::datatype field_type = field_ds.datatype();
+        hpc::h5::datatype field_type = stored_type(snap_group.id(), field_name, field_ds);
         size_t elem_size = field_type.size();
 
         // Determine field dimensionality — use Phase 4 init cache to avoid per-snapshot HDF5 calls.

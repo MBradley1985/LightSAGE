@@ -165,6 +165,49 @@ expect_no_error \
     --sage "$DUMMY_DIR" --param "$DUMMY_FILE" --alist "$DUMMY_ALIST" --output "$DUMMY_OUTPUT"
 
 # ---------------------------------------------------------------------------
+# SAGE26's SED files (model_sed_N.hdf5) beside the model file: the file
+# validated must be model_0.hdf5, whatever order the folder is listed in.
+# (-v 2 names the file it picks. The files aren't HDF5, so the tool is
+# stopped there, before it reads them.)
+# ---------------------------------------------------------------------------
+echo "--- SED files beside the model files ---"
+
+SED_DIR=$(mktemp -d)
+mkdir "$SED_DIR/out"
+for name in model_0 model_sed_0 model_sed_1 model_sed_2 model_sed_3 model_sed_4 \
+            model_sed_5 model_sed_6 model_sed_7 model_sed_8 model_sed_9; do
+    head -c 200000 /dev/zero > "$SED_DIR/out/$name.hdf5"
+done
+echo "0.5 1.0" > "$SED_DIR/alist.txt"
+cat > "$SED_DIR/model.par" <<'PAR'
+FileNameGalaxies   model
+BoxSize            62.5
+Hubble_h           0.73
+Omega              0.25
+OmegaLambda        0.75
+PAR
+
+"$CLI" -v 2 -s "$SED_DIR/out" -p "$SED_DIR/model.par" -a "$SED_DIR/alist.txt" \
+    -o "$SED_DIR/kd.h5" > "$SED_DIR/log" 2>/dev/null &
+pid=$!
+while ! grep -q "Validating file:" "$SED_DIR/log" && kill -0 "$pid" 2>/dev/null; do
+    sleep 0.1
+done
+kill "$pid" 2>/dev/null
+wait "$pid" 2>/dev/null
+picked=$(grep "Validating file:" "$SED_DIR/log")
+if echo "$picked" | grep -F -q '"model_0.hdf5"'; then
+    echo "PASS: model file validated, not its SED files"
+    PASS=$((PASS + 1))
+else
+    echo "FAIL: model file validated, not its SED files"
+    echo "      picked: $picked"
+    FAIL=$((FAIL + 1))
+fi
+
+rm -rf "$SED_DIR"
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 echo ""

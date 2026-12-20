@@ -1569,9 +1569,12 @@ void sage2kdtree_application::_validate_inputs()
                     continue;
                 }
 
-                // Prefer files matching <FileNameGalaxies>_N.hdf5 pattern (actual data files)
+                // Prefer files matching <FileNameGalaxies>_N.hdf5 pattern (actual data files),
+                // N all digits: not SAGE26's SED files, <FileNameGalaxies>_sed_N.hdf5
                 const std::string& fng_prefix = _file_name_galaxies + "_";
-                if (stem.find(fng_prefix) == 0 && stem.length() > fng_prefix.length())
+                if (stem.find(fng_prefix) == 0 && stem.length() > fng_prefix.length() &&
+                    stem.find_first_not_of("0123456789", fng_prefix.length()) ==
+                        std::string::npos)
                 {
                     first_hdf5 = dir_itr->path();
                     break;
